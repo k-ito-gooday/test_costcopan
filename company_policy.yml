@@ -1,0 +1,26 @@
+company_policy:
+  terminology:
+    # concepts:
+    #   - id: "sku"
+    #     pref_label_ja: "品番"
+    #     validate:
+    #       type: digits
+    #       length: 6
+    #       message: "品番は6桁の数字（例: 000123）"
+    #       normalize: { trim: true, upper: false }
+    #       required: true
+
+      - id: "part_no"
+        pref_label_ja: "店番"
+        validate:
+          type: regex
+          pattern: "\\d{2}$"
+          message: "店番 00 形式です"
+          required: true
+
+      # - id: "region"
+      #   validate:
+      #     type: choices
+      #     in: ["JP","US","EU"]
+      #     message: "region は JP/US/EU のいずれか"
+      #     required: false

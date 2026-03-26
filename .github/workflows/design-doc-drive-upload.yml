@@ -1,0 +1,168 @@
+# mainブランチへの変更を対象に、設計書生成とGoogle Driveへのアップロードを行うワークフローです。
+# main への push をトリガーとして動作します。
+
+name: Design Doc (Generate & Upload)
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      docs_generated: ${{ steps.generate-fastapi-docs.outputs.generated }}
+      docs_changed: ${{ steps.compare-docs.outputs.changed }}
+    steps:
+      - name: Checkout code (main branch)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+          fetch-depth: 0              # 前コミット比較のため履歴を取得
+
+      - name: Setup Python environment
+        uses: ./.github/actions/setup-python-env
+
+      - name: Generate FastAPI docs (if applicable)
+        id: generate-fastapi-docs
+        run: |
+          set -euo pipefail
+          OUTPUT_DIR="docs/api"
+          python3 -m tools.generate_api_docs --app app.main:app --output "${OUTPUT_DIR}"
+
+          if [ -f "${OUTPUT_DIR}/index.html" ]; then
+            echo "generated=true" >> "$GITHUB_OUTPUT"
+            echo "設計書を検出したためアップロード対象とします。"
+          else
+            echo "generated=false" >> "$GITHUB_OUTPUT"
+            echo "設計書が生成されなかったためアップロードをスキップします。"
+          fi
+
+      - name: Upload API docs artifact
+        if: ${{ steps.generate-fastapi-docs.outputs.generated == 'true' }}
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: fastapi-api-docs
+          path: docs/api/index.html
+          if-no-files-found: error
+
+      - name: Compute current design doc hash
+        id: current-doc-hash
+        if: steps.generate-fastapi-docs.outputs.generated == 'true'
+        run: |
+          set -euo pipefail
+          sha256sum docs/api/index.html | tee "$RUNNER_TEMP/current_doc.sha256"
+          echo "hash=$(cut -d' ' -f1 "$RUNNER_TEMP/current_doc.sha256")" >> "$GITHUB_OUTPUT"
+
+      - name: Generate previous design doc for comparison
+        id: prev-doc
+        if: steps.generate-fastapi-docs.outputs.generated == 'true'
+        run: |
+          set -euo pipefail
+          # NOTE: 過去コミットで設計書が生成できない場合は差分比較をスキップし、新規生成扱いとなります。
+          echo "generated=false" >> "$GITHUB_OUTPUT"
+
+          if ! git rev-parse HEAD^ >/dev/null 2>&1; then
+            echo "前バージョンが取得できないため差分チェックをスキップします。"
+            exit 0
+          fi
+
+          PREV_DIR="$(mktemp -d)"
+          git worktree add --detach "$PREV_DIR" HEAD^
+          pushd "$PREV_DIR" >/dev/null
+
+          if python3 -m tools.generate_api_docs --app app.main:app --output docs/api; then
+            if [ -f docs/api/index.html ]; then
+              sha256sum docs/api/index.html | tee "$RUNNER_TEMP/prev_doc.sha256"
+              echo "hash=$(cut -d' ' -f1 "$RUNNER_TEMP/prev_doc.sha256")" >> "$GITHUB_OUTPUT"
+              echo "generated=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "過去コミットでは設計書が生成されませんでした。"
+            fi
+          else
+            echo "過去コミットでの設計書生成に失敗したため差分チェックをスキップします。"
+          fi
+
+          popd >/dev/null
+          git worktree remove --force "$PREV_DIR"
+
+      - name: Compare design docs
+        id: compare-docs
+        if: steps.generate-fastapi-docs.outputs.generated == 'true'
+        run: |
+          set -euo pipefail
+          # NOTE: 過去コミットで設計書が生成されなかった場合（PREV_HASH が空）は新規作成扱いとして changed=true とみなします。
+          CURRENT_HASH="${{ steps.current-doc-hash.outputs.hash }}"
+          PREV_HASH="${{ steps.prev-doc.outputs.hash }}"
+
+          if [ -n "$PREV_HASH" ] && [ "$CURRENT_HASH" = "$PREV_HASH" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "設計書に変更がないためアップロードをスキップします。"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "設計書が更新されたためアップロード対象です。"
+          fi
+
+  drive_upload:
+    name: Upload Design Doc to Drive
+    needs: docs
+    if: needs.docs.outputs.docs_generated == 'true' && needs.docs.outputs.docs_changed == 'true'
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+          fetch-depth: 0              # 履歴取得（将来の拡張やデバッグ用）
+
+      - name: Setup Python environment
+        uses: ./.github/actions/setup-python-env
+
+      - name: Authenticate to Google Cloud via Workload Identity Federation
+        id: auth
+        uses: google-github-actions/auth@ba79af03959ebeac9769e648f473a284504d9193  # v2.1.10
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER_DRIVE_UPDATE }}
+          service_account: ${{ secrets.WIF_SA_DRIVE_UPDATE }}
+          token_format: access_token
+          create_credentials_file: true
+          export_environment_variables: true
+          access_token_scopes: https://www.googleapis.com/auth/drive
+
+      - name: Upload design doc to Google Drive
+        env:
+          DRIVE_ROOT_ID: ${{ vars.DRIVE_ROOT_ID }}
+          GITHUB_TEAM_TOKEN: ${{ secrets.GH_TEAM_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+          ENVIRONMENT: development
+        run: |
+          set -euo pipefail
+          OUTPUT_DIR="docs/api"
+          python3 -m tools.generate_api_docs --app app.main:app --output "${OUTPUT_DIR}"
+
+          if [ ! -f "${OUTPUT_DIR}/index.html" ]; then
+            echo "設計書が生成されなかったためアップロードをスキップします。"
+            exit 0
+          fi
+
+          if [ -z "${DRIVE_ROOT_ID:-}" ]; then
+            echo "DRIVE_ROOT_ID が未設定です。GitHub Variables（Org推奨）に DRIVE_ROOT_ID を設定してください。"
+            exit 1
+          fi
+
+          python3 -m tools.upload_design_doc_to_drive \
+            --file "${OUTPUT_DIR}/index.html" \
+            --drive-root-id "${DRIVE_ROOT_ID}"

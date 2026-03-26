@@ -1,0 +1,807 @@
+# ----------------------------------------------------------------------------
+# security.yml
+# ----------------------------------------------------------------------------
+# 目的:
+#   * すべての Pull Request で **静的解析 & サプライチェーン検証** を実行。
+#     （Markdown や生成物・テスト用 fixture だけの変更は除外）
+#   * 毎週 1 回、既存コードが変わらなくても **最新ルール & CVE DB** で全量スキャン。
+#   * すべての SARIF レポートを GCS にアップロードして保存。
+#   * GitHub 公式「セキュリティ強化ガイド」におけるベストプラクティス
+#     （SHA ピン留め、最小権限、CodeQL 等）を強制。
+# ----------------------------------------------------------------------------
+permissions:
+  contents: read           # リポジトリ読み取りのみ
+  pull-requests: write     # PR にコメント（reviewdog 用）
+  id-token: write          # Workload Identity 連携のため
+
+name: Security Checks
+
+on:
+  #--------------------------------------------------------------------------
+  # 1) Pull Request トリガー
+  #    - 原則すべての PR で実行
+  #    - ただしドキュメントや生成物のみの変更は除外して高速化
+  #--------------------------------------------------------------------------
+  pull_request:
+    paths-ignore:
+      - "dist/**"           # ビルド生成物
+      - "coverage/**"       # テストカバレッジ
+      - "tests/fixtures/**" # テスト用ダミーデータ
+
+  #--------------------------------------------------------------------------
+  # 2) 週次 cron
+  #    - 毎週月曜 12:00 JST (03:00 UTC)
+  #    - 依存 DB やルールが更新された場合でも検知できるように全スキャン
+  #--------------------------------------------------------------------------
+  schedule:
+    - cron: "0 3 * * 1"
+
+# ============================================================================
+# Job: lint-security
+# ----------------------------------------------------------------------------
+#   1 分以内で終わる軽量ゲート。ワークフローの整合性・ピン漏れ・
+#   基本的な脆弱性／シークレット漏えいをチェック。
+# ============================================================================
+jobs:
+  lint-security:
+    name: lint-security
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read           # リポジトリ読み取りのみ
+      pull-requests: write     # PR 書き込み権限
+      id-token: write          # Workload Identity 連携のため
+    env:
+      SECURITY_SCAN_BUCKET_SUFFIX: ${{ vars.SECURITY_SCAN_BUCKET_SUFFIX }}
+      SARIF_KEY: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+
+    steps:
+      #--------------------------------------------------------------
+      # チェックアウト
+      #    - `persist-credentials: false` により GitHub Token を無効化
+      #    - PR によるトークン窃取や CI 改ざんを防止
+      #    - 防げる攻撃: 権限昇格・トークン流出・ワークフロー乗っ取り
+      #--------------------------------------------------------------
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+
+      #--------------------------------------------------------------
+      # pinact-action（pinact ラッパー）
+      #    - すべての `uses:` にフル SHA 指定を強制
+      #    - タグ指定（例: `@v1`）があれば CI を即時失敗させる
+      #    - 防げる攻撃: サプライチェーン攻撃（タグ差し替えで悪意あるコードが実行される）
+      #--------------------------------------------------------------
+      - uses: suzuki-shunsuke/pinact-action@49cbd6acd0dbab6a6be2585d1dbdaa43b4410133  # v1.0.0
+        with:
+          skip_push: "true"      # 自動コミット不要
+
+      #--------------------------------------------------------------
+      # actionlint（reviewdog ラッパー）
+      #    - YAML 構文ミスや未クォート変数（例: `run: echo $INPUT`）を検出
+      #    - `run:` 内でのシェル解釈によるインジェクション脆弱性を防止
+      #    - 防げる攻撃: コマンドインジェクション（Shell Injection）、意図しない CI 実行
+      #--------------------------------------------------------------
+      - uses: reviewdog/action-actionlint@a5524e1c19e62881d79c1f1b9b6f09f16356e281  # v1.65.2
+        with:
+          level: error                 # エラー扱いで PR を赤く
+          reporter: github-pr-review   # 差分に吹き出し
+
+      #--------------------------------------------------------------
+      # ghalint
+      #    - `permissions:` の過剰権限を検出し、最小権限の原則を維持
+      #    - 危険イベント（例: `pull_request_target`）の使用を検知
+      #    - SHA ピン漏れチェック（pinact に加えた二重防御）
+      #    - 防げる攻撃: 特権昇格（PR 経由で Secrets 取得や write 権限行使）、サプライチェーン攻撃
+      #--------------------------------------------------------------
+      - name: Install ghalint v1.5.1
+        run: |
+          curl -sSL \
+            https://github.com/suzuki-shunsuke/ghalint/releases/download/v1.5.1/ghalint_1.5.1_linux_amd64.tar.gz \
+            | tar xz -C /usr/local/bin ghalint
+
+      - name: Run ghalint
+        run: |
+          ghalint run .
+
+      #--------------------------------------------------------------
+      # checkov (GitHub Actions フレームワーク用)
+      #    - `${{ secrets.*** }}` の危険な使い方、`run:` の展開式を深層解析
+      #    - `actionlint` が拾えない複雑な脆弱性を検出
+      #    - 防げる攻撃: コマンドインジェクション、Secrets の誤露出、CI 内部ロジック操作
+      #--------------------------------------------------------------
+      - uses: bridgecrewio/checkov-action@6375fb7a379f76cc615af7b954f0ef630037c351  # v12.3039.0
+        with:
+          framework: github_actions
+          quiet: true
+
+      #--------------------------------------------------------------
+      # Trivy FS スキャン
+      #    - Git 管理されたコード内に含まれる以下のセキュリティ問題をスキャン:
+      #        * 脆弱な OSS 依存（CVE） → log4shell など
+      #        * ハードコードされた API キーや Secrets
+      #    - 防げる攻撃: 依存ライブラリ経由の任意コード実行、秘密情報の漏洩（認証バイパス等）
+      #--------------------------------------------------------------
+      - name: Install Trivy CLI
+        run: |
+          # GitHub Releases の一時不整合を避けるため、署名検証付きの公式 apt リポジトリから固定版を導入する
+          sudo apt-get update
+          sudo apt-get install -y wget gnupg
+          wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key \
+            | gpg --dearmor \
+            | sudo tee /usr/share/keyrings/trivy.gpg >/dev/null
+          echo "deb [signed-by=/usr/share/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb generic main" \
+            | sudo tee /etc/apt/sources.list.d/trivy.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y trivy=0.69.3
+          trivy --version | grep -F "Version: 0.69.3"
+
+      - name: Run Trivy FS scan
+        run: |
+          # 既存ワークフローと同じく、結果は SARIF に保存しつつ検出だけで job は落とさない
+          trivy fs \
+            --format sarif \
+            --output trivy-fs.sarif \
+            --exit-code 0 \
+            --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL \
+            --vuln-type os,library \
+            .
+
+      - name: Count Trivy FS findings
+        id: trivy_fs_count
+        run: |
+          if [ -f trivy-fs.sarif ]; then
+            COUNT=$(jq -r '([.runs[]? | (.results // []) | length] | add) // 0' trivy-fs.sarif)
+          else
+            COUNT=0
+          fi
+          echo "🔢 Count Trivy FS findings: ${COUNT}"
+          echo "::notice title=Count Trivy FS findings::${COUNT}"
+          echo "result_count=${COUNT}" >> "$GITHUB_OUTPUT"
+
+      #------------------------------------------------------------------
+      # Google Cloud 認証（Workload Identity 連携）
+      #     - secrets.WIF_PROVIDER と secrets.WIF_SERVICE_ACCOUNT を設定
+      #------------------------------------------------------------------
+      - name: Debug GitHub context for Deploy
+        run: |
+          echo "Repository: ${{ github.repository }}"
+          echo "Ref: ${{ github.ref }}"
+          echo "Actor: ${{ github.actor }}"
+          echo "Event: ${{ github.event_name }}"
+          echo "SHA: ${{ github.sha }}"
+
+      - name: Authenticate to Google Cloud (Workload Identity)
+        uses: google-github-actions/auth@ba79af03959ebeac9769e648f473a284504d9193  # v2.1.10
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+          create_credentials_file: true
+        continue-on-error: true
+        id: wif_auth
+
+      - name: Handle authentication failure
+        if: steps.wif_auth.outcome == 'failure'
+        run: |
+          echo "❌ Workload Identity authentication failed"
+          echo ""
+          echo "🔍 Debugging information:"
+          echo "Repository: ${{ github.repository }}"
+          echo "Ref: ${{ github.ref }}"
+          echo "Actor: ${{ github.actor }}"
+          echo "Event: ${{ github.event_name }}"
+          echo ""
+          echo "⚠️ This is likely due to Workload Identity Pool attribute conditions."
+          echo "Please check the following in GCP Console:"
+          echo ""
+          echo "1. Workload Identity Pool attribute conditions:"
+          echo "   assertion.repository==\"${{ github.repository }}\""
+          echo "   assertion.ref==\"${{ github.ref }}\""
+          echo ""
+          echo "2. Service Account IAM bindings:"
+          echo "   Principal: principalSet://iam.googleapis.com/projects/PROJECT_NUMBER/locations/global/workloadIdentityPools/POOL_NAME/attribute.repository/${{ github.repository }}"
+          echo "   Role: roles/iam.workloadIdentityUser"
+          echo ""
+          echo "3. Attribute mappings in Workload Identity Provider:"
+          echo "   google.subject = assertion.sub"
+          echo "   attribute.repository = assertion.repository"
+          echo "   attribute.ref = assertion.ref"
+          echo ""
+          echo "❌ Deployment cannot proceed without proper authentication."
+          exit 1
+
+      - name: Verify authentication success
+        if: steps.wif_auth.outcome == 'success'
+        run: |
+          echo "✅ Workload Identity authentication successful"
+          echo "Checking GCP project access..."
+          gcloud config list
+
+      #------------------------------------------------------------------
+      # Cloud SDK セットアップ
+      #------------------------------------------------------------------
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@77e7a554d41e2ee56fc945c52dfd3f33d12def9a  # v2.1.4
+        with:
+          project_id: ${{ secrets.PROJECT_ID }}
+
+      - name: Configure gcloud project
+        run: gcloud config set project "${{ secrets.PROJECT_ID }}" --quiet
+
+      - name: Ensure security scan bucket exists
+        run: |
+          PROJECT_ID="${{ secrets.PROJECT_ID }}"
+          REQUIRED_REGION="asia-northeast1"
+          EXPECTED_LOCATION="$(echo "${REQUIRED_REGION}" | tr '[:lower:]' '[:upper:]')"
+          if [ -z "$PROJECT_ID" ]; then
+            echo "❌ PROJECT_ID secret is empty. Cannot ensure scan bucket."
+            exit 1
+          fi
+
+          BUCKET_SUFFIX="$(printf '%s' "${SECURITY_SCAN_BUCKET_SUFFIX:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^-*//; s/-*$//')"
+          if [ -n "${BUCKET_SUFFIX}" ] && ! printf '%s' "${BUCKET_SUFFIX}" | grep -Eq '^[a-z0-9-]+$'; then
+            echo "❌ SECURITY_SCAN_BUCKET_SUFFIX contains invalid characters: ${BUCKET_SUFFIX}"
+            exit 1
+          fi
+
+          SCAN_BUCKET="security-scan-artifacts-${PROJECT_ID}"
+          if [ -n "${BUCKET_SUFFIX}" ]; then
+            SCAN_BUCKET="${SCAN_BUCKET}-${BUCKET_SUFFIX}"
+          fi
+          BUCKET_URI="gs://${SCAN_BUCKET}"
+          echo "🔍 Ensuring bucket exists: ${BUCKET_URI} (project=${PROJECT_ID}, required_region=${REQUIRED_REGION})"
+
+          if gcloud storage buckets describe "${BUCKET_URI}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+            echo "✅ Bucket already exists. Validating and normalizing settings..."
+          else
+            echo "🛠️ Bucket not found. Creating..."
+            if gcloud storage buckets create "${BUCKET_URI}" \
+              --project="${PROJECT_ID}" \
+              --location="${REQUIRED_REGION}" \
+              --default-storage-class=STANDARD \
+              --uniform-bucket-level-access \
+              --pap >/dev/null 2>&1; then
+              echo "✅ Bucket created"
+            elif gcloud storage buckets describe "${BUCKET_URI}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+              # 並列ジョブで先に作成されたケースを許容する
+              echo "✅ Bucket was created by another concurrent job"
+            else
+              echo "❌ Failed to create or find bucket: ${BUCKET_URI}"
+              exit 1
+            fi
+          fi
+
+          BUCKET_METADATA="$(gcloud storage buckets describe "${BUCKET_URI}" --project="${PROJECT_ID}" --format=json)"
+          ACTUAL_LOCATION="$(printf '%s' "${BUCKET_METADATA}" | jq -r '.location // .location_constraint // ""')"
+          ACTUAL_LOCATION_UPPER="$(echo "${ACTUAL_LOCATION}" | tr '[:lower:]' '[:upper:]')"
+          if [ "${ACTUAL_LOCATION_UPPER}" != "${EXPECTED_LOCATION}" ]; then
+            echo "❌ Existing bucket location mismatch: expected=${EXPECTED_LOCATION}, actual=${ACTUAL_LOCATION}"
+            echo "❌ Create a bucket in ${REQUIRED_REGION} with the correct project, then rerun."
+            exit 1
+          fi
+
+          CURRENT_STORAGE_CLASS="$(printf '%s' "${BUCKET_METADATA}" | jq -r '.storageClass // .defaultStorageClass // .default_storage_class // .storage_class // ""')"
+          CURRENT_PAP="$(printf '%s' "${BUCKET_METADATA}" | jq -r '.iamConfiguration.publicAccessPrevention // .iam_configuration.public_access_prevention // .publicAccessPrevention // .public_access_prevention // ""')"
+          CURRENT_UBLA_RAW="$(printf '%s' "${BUCKET_METADATA}" | jq -r '.iamConfiguration.uniformBucketLevelAccess.enabled // .iam_configuration.uniform_bucket_level_access.enabled // .uniformBucketLevelAccess // .uniform_bucket_level_access // ""')"
+          CURRENT_UBLA="$(echo "${CURRENT_UBLA_RAW}" | tr '[:upper:]' '[:lower:]')"
+          if [ "${CURRENT_UBLA}" = "enabled" ]; then
+            CURRENT_UBLA="true"
+          elif [ "${CURRENT_UBLA}" = "disabled" ]; then
+            CURRENT_UBLA="false"
+          fi
+          LIFECYCLE_COMPLIANT="$(printf '%s' "${BUCKET_METADATA}" | jq -r '
+            ( .lifecycle.rule // .lifecycle_config.rule // .lifecycleRules // .lifecycle_rules // [] ) as $rules
+            | any(
+                $rules[]?;
+                ((.action.type // .action.actionType // .action.action_type // "") == "Delete")
+                and ((.condition.age // .condition.ageDays // -1) == 8)
+                and ((.condition.isLive // .condition.is_live // .condition.live // false) == true)
+                and (
+                  (
+                    (.condition.matchesPrefix // .condition.matches_prefix // .condition.prefixes // [])
+                    | if type == "string" then [.] else . end
+                  )
+                  | index("scans/") != null
+                )
+              )
+          ')"
+
+          if [ "$(echo "${CURRENT_STORAGE_CLASS}" | tr '[:lower:]' '[:upper:]')" != "STANDARD" ] || [ "$(echo "${CURRENT_PAP}" | tr '[:upper:]' '[:lower:]')" != "enforced" ] || [ "${CURRENT_UBLA}" != "true" ]; then
+            echo "🛠️ Bucket baseline drift detected. Applying baseline settings..."
+            if ! BASELINE_UPDATE_OUTPUT="$(gcloud storage buckets update "${BUCKET_URI}" \
+              --project="${PROJECT_ID}" \
+              --default-storage-class=STANDARD \
+              --uniform-bucket-level-access \
+              --pap 2>&1)"; then
+              echo "${BASELINE_UPDATE_OUTPUT}"
+              echo "ℹ️ Required permission hint: storage.buckets.update (usually roles/storage.admin)"
+              echo "❌ Failed to enforce bucket baseline settings on ${BUCKET_URI}"
+              exit 1
+            fi
+          else
+            echo "✅ Bucket baseline settings already compliant"
+          fi
+
+          if [ "${LIFECYCLE_COMPLIANT}" = "true" ]; then
+            echo "✅ Lifecycle rule already compliant"
+          else
+            echo "🛠️ Lifecycle drift detected. Applying lifecycle rule..."
+            LIFECYCLE_FILE="$(mktemp)"
+            printf '%s\n' '{"rule":[{"action":{"type":"Delete"},"condition":{"age":8,"isLive":true,"matchesPrefix":["scans/"]}}]}' > "${LIFECYCLE_FILE}"
+
+            if LIFECYCLE_UPDATE_OUTPUT="$(gcloud storage buckets update "${BUCKET_URI}" \
+              --project="${PROJECT_ID}" \
+              --lifecycle-file="${LIFECYCLE_FILE}" 2>&1)"; then
+              echo "✅ Lifecycle rule applied with gcloud"
+            elif GSUTIL_LIFECYCLE_OUTPUT="$(gsutil lifecycle set "${LIFECYCLE_FILE}" "${BUCKET_URI}" 2>&1)"; then
+              echo "✅ Lifecycle rule applied with gsutil fallback"
+            else
+              rm -f "${LIFECYCLE_FILE}"
+              echo "${LIFECYCLE_UPDATE_OUTPUT}"
+              echo "${GSUTIL_LIFECYCLE_OUTPUT}"
+              echo "ℹ️ Required permission hint: storage.buckets.update (usually roles/storage.admin)"
+              echo "❌ Failed to apply lifecycle rule to ${BUCKET_URI}"
+              exit 1
+            fi
+            rm -f "${LIFECYCLE_FILE}"
+          fi
+
+          UPDATED_METADATA="$(gcloud storage buckets describe "${BUCKET_URI}" --project="${PROJECT_ID}" --format=json)"
+          FINAL_STORAGE_CLASS="$(printf '%s' "${UPDATED_METADATA}" | jq -r '.storageClass // .defaultStorageClass // .default_storage_class // .storage_class // ""')"
+          FINAL_PAP="$(printf '%s' "${UPDATED_METADATA}" | jq -r '.iamConfiguration.publicAccessPrevention // .iam_configuration.public_access_prevention // .publicAccessPrevention // .public_access_prevention // ""')"
+          FINAL_UBLA_RAW="$(printf '%s' "${UPDATED_METADATA}" | jq -r '.iamConfiguration.uniformBucketLevelAccess.enabled // .iam_configuration.uniform_bucket_level_access.enabled // .uniformBucketLevelAccess // .uniform_bucket_level_access // ""')"
+          FINAL_UBLA="$(echo "${FINAL_UBLA_RAW}" | tr '[:upper:]' '[:lower:]')"
+          if [ "${FINAL_UBLA}" = "enabled" ]; then
+            FINAL_UBLA="true"
+          elif [ "${FINAL_UBLA}" = "disabled" ]; then
+            FINAL_UBLA="false"
+          fi
+          FINAL_LIFECYCLE_COMPLIANT="$(printf '%s' "${UPDATED_METADATA}" | jq -r '
+            ( .lifecycle.rule // .lifecycle_config.rule // .lifecycleRules // .lifecycle_rules // [] ) as $rules
+            | any(
+                $rules[]?;
+                ((.action.type // .action.actionType // .action.action_type // "") == "Delete")
+                and ((.condition.age // .condition.ageDays // -1) == 8)
+                and ((.condition.isLive // .condition.is_live // .condition.live // false) == true)
+                and (
+                  (
+                    (.condition.matchesPrefix // .condition.matches_prefix // .condition.prefixes // [])
+                    | if type == "string" then [.] else . end
+                  )
+                  | index("scans/") != null
+                )
+              )
+          ')"
+
+          echo "📋 Bucket config: location=${ACTUAL_LOCATION}, storageClass=${FINAL_STORAGE_CLASS}, publicAccessPrevention=${FINAL_PAP}, uniformBucketLevelAccess=${FINAL_UBLA}, lifecycleCompliant=${FINAL_LIFECYCLE_COMPLIANT}"
+          if [ "$(echo "${FINAL_STORAGE_CLASS}" | tr '[:lower:]' '[:upper:]')" != "STANDARD" ] || [ "$(echo "${FINAL_PAP}" | tr '[:upper:]' '[:lower:]')" != "enforced" ] || [ "${FINAL_UBLA}" != "true" ] || [ "${FINAL_LIFECYCLE_COMPLIANT}" != "true" ]; then
+            echo "❌ Bucket baseline verification failed for ${BUCKET_URI}"
+            exit 1
+          fi
+
+      - name: Debug GCP Identity after WIF
+        if: steps.wif_auth.outcome == 'success'
+        run: |
+          echo "🔑 Authenticated account:"
+          gcloud auth list
+          echo ""
+          echo "📛 Current project:"
+          gcloud config get-value project
+
+      - name: Pre-upload GCS access check
+        if: ${{ steps.trivy_fs_count.outputs.result_count && steps.trivy_fs_count.outputs.result_count != '0' }}
+        run: |
+          PROJECT_ID="${{ secrets.PROJECT_ID }}"
+          if [ -z "$PROJECT_ID" ]; then
+            echo "❌ PROJECT_ID secret is empty. Cannot determine scan bucket."
+            exit 1
+          fi
+          BUCKET_SUFFIX="$(printf '%s' "${SECURITY_SCAN_BUCKET_SUFFIX:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^-*//; s/-*$//')"
+          SCAN_BUCKET="security-scan-artifacts-${PROJECT_ID}"
+          if [ -n "${BUCKET_SUFFIX}" ]; then
+            SCAN_BUCKET="${SCAN_BUCKET}-${BUCKET_SUFFIX}"
+          fi
+          echo "🔍 Checking access to GCS bucket..."
+          echo "Authenticated as: $(gcloud auth list --filter=status:ACTIVE --format='value(account)')"
+          echo "Listing bucket: gs://${SCAN_BUCKET}"
+          if ! gsutil ls -b "gs://${SCAN_BUCKET}"; then
+            echo "❌ Cannot access GCS bucket - likely missing 'roles/storage.objectViewer' or 'objectCreator'"
+            exit 1
+          fi
+
+      #--------------------------------------------------------------
+      # SARIF アップロード
+      #    - スキャン結果を GCS にアップロード（GitHub Code Scanning に依存せず保管）
+      #    - レポート改ざんや失効を防ぎ、ログとしての完全性・永続性を確保
+      #    - 防げる攻撃: ログ不在による検出漏れ、インシデント時の事後調査不能
+      #--------------------------------------------------------------
+      - name: Upload SARIF to GCS
+        if: ${{ steps.trivy_fs_count.outputs.result_count && steps.trivy_fs_count.outputs.result_count != '0' }}
+        run: |
+          RESULT_COUNT="${{ steps.trivy_fs_count.outputs.result_count }}"
+          if [ -z "$RESULT_COUNT" ] || [ "$RESULT_COUNT" -eq 0 ]; then
+            echo "ℹ️ No Trivy findings. Skipping upload."
+            exit 0
+          fi
+
+          DATE=$(date -u +%Y/%m/%d)
+          TIMESTAMP=$(date -u +%Y-%m-%dT%H%M%SZ)
+          REPO_NAME=$(echo "${GITHUB_REPOSITORY}" | cut -d/ -f2)
+          PROJECT_ID="${{ secrets.PROJECT_ID }}"
+          if [ -z "$PROJECT_ID" ]; then
+            echo "❌ PROJECT_ID secret is empty. Cannot determine scan bucket."
+            exit 1
+          fi
+          BUCKET_SUFFIX="$(printf '%s' "${SECURITY_SCAN_BUCKET_SUFFIX:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^-*//; s/-*$//')"
+          SCAN_BUCKET="security-scan-artifacts-${PROJECT_ID}"
+          if [ -n "${BUCKET_SUFFIX}" ]; then
+            SCAN_BUCKET="${SCAN_BUCKET}-${BUCKET_SUFFIX}"
+          fi
+          DEST="gs://${SCAN_BUCKET}/scans/${REPO_NAME}/trivy/${DATE}/trivy-${TIMESTAMP}-${SARIF_KEY}.sarif"
+
+          echo "📤 Uploading to: $DEST"
+          echo "👤 Authenticated as: $(gcloud auth list --filter=status:ACTIVE --format='value(account)')"
+
+          if gsutil cp "trivy-fs.sarif" "$DEST"; then
+            echo "✅ Upload succeeded"
+          else
+            echo "❌ Upload failed — likely due to missing IAM role (e.g. roles/storage.objectCreator)"
+            exit 1
+          fi
+# ============================================================================
+# Job: codeql-analysis
+# ----------------------------------------------------------------------------
+#   CodeQL による本格的静的解析。GitHub Actions と **Python** のデータフロー
+#   脆弱性を検知。Python はビルド不要なので autobuild ステップは省略。
+# ============================================================================
+
+  codeql-analysis:
+    name: codeql-analysis-${{ matrix.language }}
+    needs: lint-security
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write          # Workload Identity 連携のため
+      security-events: write
+    env:
+      SECURITY_SCAN_BUCKET_SUFFIX: ${{ vars.SECURITY_SCAN_BUCKET_SUFFIX }}
+      SARIF_KEY: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+    strategy:
+      matrix:
+        language: [ python, javascript ]
+
+    steps:
+      #--------------------------------------------------------------
+      # チェックアウト（CodeQL の解析対象を取得）
+      #    - 防げる攻撃: 権限昇格、CI 改ざん
+      #--------------------------------------------------------------
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+
+      #--------------------------------------------------------------
+      # JavaScript/TypeScript ソースの有無を事前判定
+      #    - JS/TS が無い場合は `javascript` マトリクスの CodeQL をスキップ
+      #--------------------------------------------------------------
+      - name: Detect JavaScript/TypeScript sources
+        id: detect_js
+        run: |
+          JS_FILES=$(find "$GITHUB_WORKSPACE" \
+            -path "$GITHUB_WORKSPACE/.git" -prune -o \
+            -path "$GITHUB_WORKSPACE/node_modules" -prune -o \
+            -type f \( -name "*.js" -o -name "*.jsx" -o -name "*.ts" -o -name "*.tsx" \) -print)
+          if [ -n "$JS_FILES" ]; then
+            echo "has_js=true" >> "$GITHUB_OUTPUT"
+            echo "✅ JavaScript/TypeScript ソースを検出しました。CodeQL 解析を実行します。"
+          else
+            echo "has_js=false" >> "$GITHUB_OUTPUT"
+            echo "ℹ️ JavaScript/TypeScript ソースが見つからないため、JavaScript の CodeQL 解析をスキップします。"
+          fi
+
+      #--------------------------------------------------------------
+      # CodeQL 初期化 + Security Lab 拡張クエリ
+      #    - GitHub Actions および Python 向けに拡張セキュリティルールを適用
+      #    - 防げる攻撃:
+      #        * Python: SQLインジェクション、OSコマンドインジェクション、セッション固定、情報漏洩
+      #        * Actions: Secrets 漏洩、無防備な外部呼び出し、危険な if 条件の誤用
+      #--------------------------------------------------------------
+      - uses: github/codeql-action/init@181d5eefc20863364f96762470ba6f862bdef56b  # v3.29.2
+        if: ${{ matrix.language != 'javascript' || steps.detect_js.outputs.has_js == 'true' }}
+        with:
+          languages: ${{ matrix.language }}
+
+      #--------------------------------------------------------------
+      # CodeQL 解析実行 & SARIF 出力
+      #    - 事前構築済みの CodeQL データベースを使って解析（※ autobuild 不要な Python 向け）
+      #    - PR に関連する全コードを静的に解析し、潜在的脆弱性を SARIF に出力
+      #--------------------------------------------------------------
+      - name: Run CodeQL analyze (default suite)
+        if: ${{ matrix.language != 'javascript' || steps.detect_js.outputs.has_js == 'true' }}
+        uses: github/codeql-action/analyze@181d5eefc20863364f96762470ba6f862bdef56b
+        with:
+          category: "/language:${{ matrix.language }}"
+          upload: false
+          output: codeql-output
+
+      - name: Debug SARIF ファイルの場所
+        if: ${{ matrix.language != 'javascript' || steps.detect_js.outputs.has_js == 'true' }}
+        run: |
+          echo "📁 GITHUB_WORKSPACE = $GITHUB_WORKSPACE"
+          echo "🔍 SARIF ファイルを検索します..."
+          find "$GITHUB_WORKSPACE" -name '*.sarif' -print
+
+      - name: Count CodeQL findings
+        id: codeql_count
+        if: ${{ matrix.language != 'javascript' || steps.detect_js.outputs.has_js == 'true' }}
+        run: |
+          SARIF_FILE="${{ github.workspace }}/codeql-output/${{ matrix.language }}.sarif"
+          if [ -f "$SARIF_FILE" ]; then
+            COUNT=$(jq -r '([.runs[]? | (.results // []) | length] | add) // 0' "$SARIF_FILE")
+          else
+            COUNT=0
+          fi
+          echo "🔢 Count CodeQL findings (${{ matrix.language }}): ${COUNT}"
+          echo "::notice title=Count CodeQL findings (${{ matrix.language }})::${COUNT}"
+          echo "result_count=${COUNT}" >> "$GITHUB_OUTPUT"
+
+      #------------------------------------------------------------------
+      # Google Cloud 認証（Workload Identity 連携）
+      #     - secrets.WIF_PROVIDER と secrets.WIF_SERVICE_ACCOUNT を設定
+      #------------------------------------------------------------------
+      - name: Debug GitHub context for Deploy
+        if: ${{ matrix.language != 'javascript' || steps.detect_js.outputs.has_js == 'true' }}
+        run: |
+          echo "Repository: ${{ github.repository }}"
+          echo "Ref: ${{ github.ref }}"
+          echo "Actor: ${{ github.actor }}"
+          echo "Event: ${{ github.event_name }}"
+          echo "SHA: ${{ github.sha }}"
+
+      - name: Authenticate to Google Cloud (Workload Identity)
+        if: ${{ matrix.language != 'javascript' || steps.detect_js.outputs.has_js == 'true' }}
+        uses: google-github-actions/auth@ba79af03959ebeac9769e648f473a284504d9193  # v2.1.10
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+          create_credentials_file: true
+        continue-on-error: true
+        id: wif_auth
+
+      - name: Handle authentication failure
+        if: ${{ (matrix.language != 'javascript' || steps.detect_js.outputs.has_js == 'true') && steps.wif_auth.outcome == 'failure' }}
+        run: |
+          echo "❌ Workload Identity authentication failed"
+          echo ""
+          echo "🔍 Debugging information:"
+          echo "Repository: ${{ github.repository }}"
+          echo "Ref: ${{ github.ref }}"
+          echo "Actor: ${{ github.actor }}"
+          echo "Event: ${{ github.event_name }}"
+          echo ""
+          echo "⚠️ This is likely due to Workload Identity Pool attribute conditions."
+          echo "Please check the following in GCP Console:"
+          echo ""
+          echo "1. Workload Identity Pool attribute conditions:"
+          echo "   assertion.repository==\"${{ github.repository }}\""
+          echo "   assertion.ref==\"${{ github.ref }}\""
+          echo ""
+          echo "2. Service Account IAM bindings:"
+          echo "   Principal: principalSet://iam.googleapis.com/projects/PROJECT_NUMBER/locations/global/workloadIdentityPools/POOL_NAME/attribute.repository/${{ github.repository }}"
+          echo "   Role: roles/iam.workloadIdentityUser"
+          echo ""
+          echo "3. Attribute mappings in Workload Identity Provider:"
+          echo "   google.subject = assertion.sub"
+          echo "   attribute.repository = assertion.repository"
+          echo "   attribute.ref = assertion.ref"
+          echo ""
+          echo "❌ Deployment cannot proceed without proper authentication."
+          exit 1
+
+      - name: Verify authentication success
+        if: ${{ (matrix.language != 'javascript' || steps.detect_js.outputs.has_js == 'true') && steps.wif_auth.outcome == 'success' }}
+        run: |
+          echo "✅ Workload Identity authentication successful"
+          echo "Checking GCP project access..."
+          gcloud config list
+
+      #------------------------------------------------------------------
+      # Cloud SDK セットアップ
+      #------------------------------------------------------------------
+      - name: Set up Cloud SDK
+        if: ${{ matrix.language != 'javascript' || steps.detect_js.outputs.has_js == 'true' }}
+        uses: google-github-actions/setup-gcloud@77e7a554d41e2ee56fc945c52dfd3f33d12def9a  # v2.1.4
+        with:
+          project_id: ${{ secrets.PROJECT_ID }}
+
+      - name: Configure gcloud project
+        if: ${{ matrix.language != 'javascript' || steps.detect_js.outputs.has_js == 'true' }}
+        run: gcloud config set project "${{ secrets.PROJECT_ID }}" --quiet
+
+      - name: Ensure security scan bucket exists
+        if: ${{ matrix.language != 'javascript' || steps.detect_js.outputs.has_js == 'true' }}
+        run: |
+          PROJECT_ID="${{ secrets.PROJECT_ID }}"
+          REQUIRED_REGION="asia-northeast1"
+          EXPECTED_LOCATION="$(echo "${REQUIRED_REGION}" | tr '[:lower:]' '[:upper:]')"
+          if [ -z "$PROJECT_ID" ]; then
+            echo "❌ PROJECT_ID secret is empty. Cannot ensure scan bucket."
+            exit 1
+          fi
+
+          BUCKET_SUFFIX="$(printf '%s' "${SECURITY_SCAN_BUCKET_SUFFIX:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^-*//; s/-*$//')"
+          if [ -n "${BUCKET_SUFFIX}" ] && ! printf '%s' "${BUCKET_SUFFIX}" | grep -Eq '^[a-z0-9-]+$'; then
+            echo "❌ SECURITY_SCAN_BUCKET_SUFFIX contains invalid characters: ${BUCKET_SUFFIX}"
+            exit 1
+          fi
+
+          SCAN_BUCKET="security-scan-artifacts-${PROJECT_ID}"
+          if [ -n "${BUCKET_SUFFIX}" ]; then
+            SCAN_BUCKET="${SCAN_BUCKET}-${BUCKET_SUFFIX}"
+          fi
+          BUCKET_URI="gs://${SCAN_BUCKET}"
+          echo "🔍 Ensuring bucket exists: ${BUCKET_URI} (project=${PROJECT_ID}, required_region=${REQUIRED_REGION})"
+
+          if gcloud storage buckets describe "${BUCKET_URI}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+            echo "✅ Bucket already exists. Validating and normalizing settings..."
+          else
+            echo "🛠️ Bucket not found. Creating..."
+            if gcloud storage buckets create "${BUCKET_URI}" \
+              --project="${PROJECT_ID}" \
+              --location="${REQUIRED_REGION}" \
+              --default-storage-class=STANDARD \
+              --uniform-bucket-level-access \
+              --pap >/dev/null 2>&1; then
+              echo "✅ Bucket created"
+            elif gcloud storage buckets describe "${BUCKET_URI}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+              # 並列ジョブで先に作成されたケースを許容する
+              echo "✅ Bucket was created by another concurrent job"
+            else
+              echo "❌ Failed to create or find bucket: ${BUCKET_URI}"
+              exit 1
+            fi
+          fi
+
+          BUCKET_METADATA="$(gcloud storage buckets describe "${BUCKET_URI}" --project="${PROJECT_ID}" --format=json)"
+          ACTUAL_LOCATION="$(printf '%s' "${BUCKET_METADATA}" | jq -r '.location // .location_constraint // ""')"
+          ACTUAL_LOCATION_UPPER="$(echo "${ACTUAL_LOCATION}" | tr '[:lower:]' '[:upper:]')"
+          if [ "${ACTUAL_LOCATION_UPPER}" != "${EXPECTED_LOCATION}" ]; then
+            echo "❌ Existing bucket location mismatch: expected=${EXPECTED_LOCATION}, actual=${ACTUAL_LOCATION}"
+            echo "❌ Create a bucket in ${REQUIRED_REGION} with the correct project, then rerun."
+            exit 1
+          fi
+
+          CURRENT_STORAGE_CLASS="$(printf '%s' "${BUCKET_METADATA}" | jq -r '.storageClass // .defaultStorageClass // .default_storage_class // .storage_class // ""')"
+          CURRENT_PAP="$(printf '%s' "${BUCKET_METADATA}" | jq -r '.iamConfiguration.publicAccessPrevention // .iam_configuration.public_access_prevention // .publicAccessPrevention // .public_access_prevention // ""')"
+          CURRENT_UBLA_RAW="$(printf '%s' "${BUCKET_METADATA}" | jq -r '.iamConfiguration.uniformBucketLevelAccess.enabled // .iam_configuration.uniform_bucket_level_access.enabled // .uniformBucketLevelAccess // .uniform_bucket_level_access // ""')"
+          CURRENT_UBLA="$(echo "${CURRENT_UBLA_RAW}" | tr '[:upper:]' '[:lower:]')"
+          if [ "${CURRENT_UBLA}" = "enabled" ]; then
+            CURRENT_UBLA="true"
+          elif [ "${CURRENT_UBLA}" = "disabled" ]; then
+            CURRENT_UBLA="false"
+          fi
+          LIFECYCLE_COMPLIANT="$(printf '%s' "${BUCKET_METADATA}" | jq -r '
+            ( .lifecycle.rule // .lifecycle_config.rule // .lifecycleRules // .lifecycle_rules // [] ) as $rules
+            | any(
+                $rules[]?;
+                ((.action.type // .action.actionType // .action.action_type // "") == "Delete")
+                and ((.condition.age // .condition.ageDays // -1) == 8)
+                and ((.condition.isLive // .condition.is_live // .condition.live // false) == true)
+                and (
+                  (
+                    (.condition.matchesPrefix // .condition.matches_prefix // .condition.prefixes // [])
+                    | if type == "string" then [.] else . end
+                  )
+                  | index("scans/") != null
+                )
+              )
+          ')"
+
+          if [ "$(echo "${CURRENT_STORAGE_CLASS}" | tr '[:lower:]' '[:upper:]')" != "STANDARD" ] || [ "$(echo "${CURRENT_PAP}" | tr '[:upper:]' '[:lower:]')" != "enforced" ] || [ "${CURRENT_UBLA}" != "true" ]; then
+            echo "🛠️ Bucket baseline drift detected. Applying baseline settings..."
+            if ! BASELINE_UPDATE_OUTPUT="$(gcloud storage buckets update "${BUCKET_URI}" \
+              --project="${PROJECT_ID}" \
+              --default-storage-class=STANDARD \
+              --uniform-bucket-level-access \
+              --pap 2>&1)"; then
+              echo "${BASELINE_UPDATE_OUTPUT}"
+              echo "ℹ️ Required permission hint: storage.buckets.update (usually roles/storage.admin)"
+              echo "❌ Failed to enforce bucket baseline settings on ${BUCKET_URI}"
+              exit 1
+            fi
+          else
+            echo "✅ Bucket baseline settings already compliant"
+          fi
+
+          if [ "${LIFECYCLE_COMPLIANT}" = "true" ]; then
+            echo "✅ Lifecycle rule already compliant"
+          else
+            echo "🛠️ Lifecycle drift detected. Applying lifecycle rule..."
+            LIFECYCLE_FILE="$(mktemp)"
+            printf '%s\n' '{"rule":[{"action":{"type":"Delete"},"condition":{"age":8,"isLive":true,"matchesPrefix":["scans/"]}}]}' > "${LIFECYCLE_FILE}"
+
+            if LIFECYCLE_UPDATE_OUTPUT="$(gcloud storage buckets update "${BUCKET_URI}" \
+              --project="${PROJECT_ID}" \
+              --lifecycle-file="${LIFECYCLE_FILE}" 2>&1)"; then
+              echo "✅ Lifecycle rule applied with gcloud"
+            elif GSUTIL_LIFECYCLE_OUTPUT="$(gsutil lifecycle set "${LIFECYCLE_FILE}" "${BUCKET_URI}" 2>&1)"; then
+              echo "✅ Lifecycle rule applied with gsutil fallback"
+            else
+              rm -f "${LIFECYCLE_FILE}"
+              echo "${LIFECYCLE_UPDATE_OUTPUT}"
+              echo "${GSUTIL_LIFECYCLE_OUTPUT}"
+              echo "ℹ️ Required permission hint: storage.buckets.update (usually roles/storage.admin)"
+              echo "❌ Failed to apply lifecycle rule to ${BUCKET_URI}"
+              exit 1
+            fi
+            rm -f "${LIFECYCLE_FILE}"
+          fi
+
+          UPDATED_METADATA="$(gcloud storage buckets describe "${BUCKET_URI}" --project="${PROJECT_ID}" --format=json)"
+          FINAL_STORAGE_CLASS="$(printf '%s' "${UPDATED_METADATA}" | jq -r '.storageClass // .defaultStorageClass // .default_storage_class // .storage_class // ""')"
+          FINAL_PAP="$(printf '%s' "${UPDATED_METADATA}" | jq -r '.iamConfiguration.publicAccessPrevention // .iam_configuration.public_access_prevention // .publicAccessPrevention // .public_access_prevention // ""')"
+          FINAL_UBLA_RAW="$(printf '%s' "${UPDATED_METADATA}" | jq -r '.iamConfiguration.uniformBucketLevelAccess.enabled // .iam_configuration.uniform_bucket_level_access.enabled // .uniformBucketLevelAccess // .uniform_bucket_level_access // ""')"
+          FINAL_UBLA="$(echo "${FINAL_UBLA_RAW}" | tr '[:upper:]' '[:lower:]')"
+          if [ "${FINAL_UBLA}" = "enabled" ]; then
+            FINAL_UBLA="true"
+          elif [ "${FINAL_UBLA}" = "disabled" ]; then
+            FINAL_UBLA="false"
+          fi
+          FINAL_LIFECYCLE_COMPLIANT="$(printf '%s' "${UPDATED_METADATA}" | jq -r '
+            ( .lifecycle.rule // .lifecycle_config.rule // .lifecycleRules // .lifecycle_rules // [] ) as $rules
+            | any(
+                $rules[]?;
+                ((.action.type // .action.actionType // .action.action_type // "") == "Delete")
+                and ((.condition.age // .condition.ageDays // -1) == 8)
+                and ((.condition.isLive // .condition.is_live // .condition.live // false) == true)
+                and (
+                  (
+                    (.condition.matchesPrefix // .condition.matches_prefix // .condition.prefixes // [])
+                    | if type == "string" then [.] else . end
+                  )
+                  | index("scans/") != null
+                )
+              )
+          ')"
+
+          echo "📋 Bucket config: location=${ACTUAL_LOCATION}, storageClass=${FINAL_STORAGE_CLASS}, publicAccessPrevention=${FINAL_PAP}, uniformBucketLevelAccess=${FINAL_UBLA}, lifecycleCompliant=${FINAL_LIFECYCLE_COMPLIANT}"
+          if [ "$(echo "${FINAL_STORAGE_CLASS}" | tr '[:lower:]' '[:upper:]')" != "STANDARD" ] || [ "$(echo "${FINAL_PAP}" | tr '[:upper:]' '[:lower:]')" != "enforced" ] || [ "${FINAL_UBLA}" != "true" ] || [ "${FINAL_LIFECYCLE_COMPLIANT}" != "true" ]; then
+            echo "❌ Bucket baseline verification failed for ${BUCKET_URI}"
+            exit 1
+          fi
+
+      #--------------------------------------------------------------
+      # CodeQL SARIF アップロード
+      #    - CodeQL スキャン結果を GCS にアップロードして長期保存
+      #    - Trivy 同様にタイムスタンプ・PR 番号で命名され、監査証跡として統一管理可能
+      #--------------------------------------------------------------
+      - name: Upload CodeQL SARIF to GCS
+        if: ${{ (matrix.language != 'javascript' || steps.detect_js.outputs.has_js == 'true') && steps.codeql_count.outputs.result_count && steps.codeql_count.outputs.result_count != '0' }}
+        run: |
+          RESULT_COUNT="${{ steps.codeql_count.outputs.result_count }}"
+          if [ -z "$RESULT_COUNT" ] || [ "$RESULT_COUNT" -eq 0 ]; then
+            echo "ℹ️ No CodeQL findings. Skipping upload."
+            exit 0
+          fi
+
+          DATE=$(date -u +%Y/%m/%d)
+          TIMESTAMP=$(date -u +%Y-%m-%dT%H%M%SZ)
+          REPO_NAME=$(echo "${GITHUB_REPOSITORY}" | cut -d/ -f2)
+          PROJECT_ID="${{ secrets.PROJECT_ID }}"
+          if [ -z "$PROJECT_ID" ]; then
+            echo "❌ PROJECT_ID secret is empty. Cannot determine scan bucket."
+            exit 1
+          fi
+          BUCKET_SUFFIX="$(printf '%s' "${SECURITY_SCAN_BUCKET_SUFFIX:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^-*//; s/-*$//')"
+          SCAN_BUCKET="security-scan-artifacts-${PROJECT_ID}"
+          if [ -n "${BUCKET_SUFFIX}" ]; then
+            SCAN_BUCKET="${SCAN_BUCKET}-${BUCKET_SUFFIX}"
+          fi
+          SARIF_FILE="${{ github.workspace }}/codeql-output/${{ matrix.language }}.sarif"
+          if [ -f "$SARIF_FILE" ]; then
+            gsutil cp "$SARIF_FILE" "gs://${SCAN_BUCKET}/scans/${REPO_NAME}/codeql/${{ matrix.language }}/${DATE}/${{ matrix.language }}-${TIMESTAMP}-${SARIF_KEY}.sarif"
+          else
+            echo "❌ SARIF ファイルが見つかりませんでした： $SARIF_FILE"
+            exit 1
+          fi

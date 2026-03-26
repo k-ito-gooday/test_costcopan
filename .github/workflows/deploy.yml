@@ -1,0 +1,448 @@
+# ----------------------------------------------------------------------------
+# deploy.yml  （Cloud Run 自動デプロイ + セキュリティゲート + IAP 設定）
+# ----------------------------------------------------------------------------
+# 目的:
+#   * main/develop ブランチにマージされたコミットを Cloud Run へ自動デプロイ。
+#   * **Workload Identity 連携**で認証（JSON鍵不要でより安全）。
+#   * Secret Manager から環境変数とクレデンシャル情報を取得。
+#   * コンテナビルド後に Trivy でイメージ脆弱性をスキャンし、SARIF をアップロード。
+#   * cosign でイメージに署名し、Binary Authorization で **署名付きのみ許可**。
+#   * IAP 連携用 IAM バインドまで自動化し、`ACCESS_MEMBERS` に列挙した
+#     ユーザ／グループだけがアクセスできるようにする。
+# ----------------------------------------------------------------------------
+permissions:
+  contents: read           # ソース取得のみ
+  id-token: write          # Workload Identity 連携のため
+name: Deploy to Cloud Run
+
+on:
+  push:
+    branches: [ main, develop ]
+
+env:
+  REGION: asia-northeast1
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # main は production、develop は development の GitHub Environment を利用
+    environment: ${{ github.ref_name == 'main' && 'production' || 'development' }}
+    permissions:
+      contents: read           # ソース取得のみ
+      id-token: write          # Workload Identity 連携のため
+
+    steps:
+      #------------------------------------------------------------------
+      # チェックアウト
+      #------------------------------------------------------------------
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+
+      #------------------------------------------------------------------
+      # Google Cloud 認証（Workload Identity 連携）
+      #     - secrets.WIF_PROVIDER と secrets.WIF_SERVICE_ACCOUNT を設定
+      #------------------------------------------------------------------
+      - name: Debug GitHub context for Deploy
+        run: |
+          echo "Repository: ${{ github.repository }}"
+          echo "Ref: ${{ github.ref }}"
+          echo "Actor: ${{ github.actor }}"
+          echo "Event: ${{ github.event_name }}"
+          echo "SHA: ${{ github.sha }}"
+
+      - name: Authenticate to Google Cloud (Workload Identity)
+        uses: google-github-actions/auth@ba79af03959ebeac9769e648f473a284504d9193  # v2.1.10
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+          create_credentials_file: true
+        continue-on-error: true
+        id: wif_auth
+
+      - name: Handle authentication failure
+        if: steps.wif_auth.outcome == 'failure'
+        run: |
+          echo "❌ Workload Identity authentication failed"
+          echo ""
+          echo "🔍 Debugging information:"
+          echo "Repository: ${{ github.repository }}"
+          echo "Ref: ${{ github.ref }}"
+          echo "Actor: ${{ github.actor }}"
+          echo "Event: ${{ github.event_name }}"
+          echo ""
+          echo "⚠️ This is likely due to Workload Identity Pool attribute conditions."
+          echo "Please check the following in GCP Console:"
+          echo ""
+          echo "1. Workload Identity Pool attribute conditions:"
+          echo "   assertion.repository==\"${{ github.repository }}\""
+          echo "   assertion.ref==\"${{ github.ref }}\""
+          echo ""
+          echo "2. Service Account IAM bindings:"
+          echo "   Principal: principalSet://iam.googleapis.com/projects/PROJECT_NUMBER/locations/global/workloadIdentityPools/POOL_NAME/attribute.repository/${{ github.repository }}"
+          echo "   Role: roles/iam.workloadIdentityUser"
+          echo ""
+          echo "3. Attribute mappings in Workload Identity Provider:"
+          echo "   google.subject = assertion.sub"
+          echo "   attribute.repository = assertion.repository"
+          echo "   attribute.ref = assertion.ref"
+          echo ""
+          echo "❌ Deployment cannot proceed without proper authentication."
+          exit 1
+
+      - name: Verify authentication success
+        if: steps.wif_auth.outcome == 'success'
+        run: |
+          echo "✅ Workload Identity authentication successful"
+          echo "Checking GCP project access..."
+          gcloud config list
+
+      #------------------------------------------------------------------
+      # deploy 用の設定値を後続 step だけへ引き継ぐ
+      #     - job.env へ secrets を置かず、既存の run 手順は維持する
+      #------------------------------------------------------------------
+      - name: Export deploy configuration
+        env:
+          PROJECT_ID: ${{ secrets.PROJECT_ID }}
+          SERVICE_NAME: ${{ secrets.SERVICE_NAME }}
+          APP_SECRETS_NAME: ${{ secrets.SECRET_ID }}
+          VPC_CONNECTOR: ${{ secrets.VPC_CONNECTOR || 'gooday-serverless' }}
+        run: |
+          {
+            echo "PROJECT_ID=${PROJECT_ID}"
+            echo "SERVICE_NAME=${SERVICE_NAME}"
+            echo "APP_SECRETS_NAME=${APP_SECRETS_NAME}"
+            echo "VPC_CONNECTOR=${VPC_CONNECTOR}"
+          } >> "$GITHUB_ENV"
+
+      #------------------------------------------------------------------
+      # Cloud SDK セットアップ
+      #------------------------------------------------------------------
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@77e7a554d41e2ee56fc945c52dfd3f33d12def9a  # v2.1.4
+        with:
+          project_id: ${{ secrets.PROJECT_ID }}
+          export_default_credentials: true
+
+      - name: Configure gcloud project
+        run: gcloud config set project "${PROJECT_ID}" --quiet
+
+      #------------------------------------------------------------------
+      # Cloud Run 用環境変数設定（SECRET_IDのみ）
+      #------------------------------------------------------------------
+      - name: Prepare Cloud Run environment variables
+        run: |
+          echo "🔧 Preparing Cloud Run environment variables..."
+          
+          # SECRET_IDのみを環境変数として設定
+          mkdir -p config
+          echo "SECRET_ID: \"${APP_SECRETS_NAME}\"" > config/env.yaml
+          
+          echo "✅ Environment variables prepared for Cloud Run"
+          echo "-- Setting SECRET_ID: ${APP_SECRETS_NAME} --"
+
+      #------------------------------------------------------------------
+      # IMAGE_TAG を GITHUB_ENV に定義
+      #------------------------------------------------------------------
+      - name: Set image tag
+        run: echo "IMAGE_TAG=${REGION}-docker.pkg.dev/${PROJECT_ID}/${SERVICE_NAME}/${SERVICE_NAME}:${GITHUB_SHA}" >> "$GITHUB_ENV"
+
+      - name: Build & Push Docker image
+        run: |
+          gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
+          docker build -f docker/Dockerfile -t "${IMAGE_TAG}" .
+          docker push "${IMAGE_TAG}"
+
+      #--------------------------------------------------------------
+      # Trivy image スキャン
+      #    - Git 管理されたコード内に含まれる以下のセキュリティ問題をスキャン:
+      #        * 脆弱な OSS 依存（CVE） → log4shell など
+      #        * ハードコードされた API キーや Secrets
+      #    - 防げる攻撃: 依存ライブラリ経由の任意コード実行、秘密情報の漏洩（認証バイパス等）
+      #--------------------------------------------------------------
+      - name: Install Trivy CLI
+        run: |
+          # GitHub Releases の一時不整合を避けるため、署名検証付きの公式 apt リポジトリから固定版を導入する
+          sudo apt-get update
+          sudo apt-get install -y wget gnupg
+          wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key \
+            | gpg --dearmor \
+            | sudo tee /usr/share/keyrings/trivy.gpg >/dev/null
+          echo "deb [signed-by=/usr/share/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb generic main" \
+            | sudo tee /etc/apt/sources.list.d/trivy.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y trivy=0.69.3
+          trivy --version | grep -F "Version: 0.69.3"
+
+      - name: Scan Docker image with Trivy
+        run: |
+          # 既存ワークフローと同じ閾値で脆弱性を検出し、結果は SARIF に保存する
+          trivy image \
+            --format sarif \
+            --output trivy-image.sarif \
+            --exit-code 0 \
+            --ignore-unfixed \
+            --severity CRITICAL,HIGH \
+            --vuln-type os,library \
+            "${IMAGE_TAG}"
+        continue-on-error: true
+        id: trivy_scan
+
+      - name: Count Trivy image findings
+        id: trivy_image_check
+        run: |
+          RESULTS_COUNT=0
+          echo "🔍 Trivy scan completed"
+          if [ -f trivy-image.sarif ]; then
+            # SARIFファイルから結果を解析
+            RESULTS_COUNT=$(jq -r '([.runs[]? | (.results // []) | length] | add) // 0' trivy-image.sarif)
+            echo "🔢 Count Trivy image findings: ${RESULTS_COUNT}"
+            echo "::notice title=Count Trivy image findings::${RESULTS_COUNT}"
+            
+            if [ "$RESULTS_COUNT" -gt 0 ]; then
+              echo "⚠️ Security vulnerabilities detected in Docker image"
+              echo "SARIF report will be uploaded to GCS for review"
+              # 最初の5件の脆弱性を表示（詳細すぎないように）
+              echo "Top vulnerabilities:"
+              jq -r '.runs[0].results[0:5][] | "- \(.ruleId): \(.message.text)"' trivy-image.sarif 2>/dev/null || echo "Could not parse vulnerabilities"
+            else
+              echo "✅ No security vulnerabilities detected"
+            fi
+          else
+            echo "❌ trivy-image.sarif not found"
+          fi
+          echo "result_count=$RESULTS_COUNT" >> "$GITHUB_OUTPUT"
+
+      - name: Show Trivy image scan summary
+        if: failure()
+        run: |
+          echo "🔍 Displaying Trivy scan summary (failure case):"
+          if [ -f trivy-image.sarif ]; then
+            jq '.runs[].results[] | {ruleId, message: .message.text}' trivy-image.sarif || cat trivy-image.sarif
+          else
+            echo "❌ trivy-image.sarif not found."
+          fi
+
+      #--------------------------------------------------------------
+      # SARIF アップロード
+      #    - スキャン結果を GCS にアップロード（GitHub Code Scanning に依存せず保管）
+      #    - レポート改ざんや失効を防ぎ、ログとしての完全性・永続性を確保
+      #    - 防げる攻撃: ログ不在による検出漏れ、インシデント時の事後調査不能
+      #--------------------------------------------------------------
+      - name: Upload SARIF to GCS
+        if: ${{ steps.trivy_image_check.outputs.result_count && steps.trivy_image_check.outputs.result_count != '0' }}
+        run: |
+          RESULT_COUNT="${{ steps.trivy_image_check.outputs.result_count }}"
+          if [ -z "$RESULT_COUNT" ] || [ "$RESULT_COUNT" -eq 0 ]; then
+            echo "ℹ️ No vulnerabilities detected. Skipping upload."
+            exit 0
+          fi
+
+          DATE=$(date -u +%Y/%m/%d)
+          TIMESTAMP=$(date -u +%Y-%m-%dT%H%M%SZ)
+          REPO_NAME=$(echo "${GITHUB_REPOSITORY}" | cut -d/ -f2)
+          PROJECT_ID="${{ secrets.PROJECT_ID }}"
+          if [ -z "$PROJECT_ID" ]; then
+            echo "❌ PROJECT_ID secret is empty. Cannot determine scan bucket."
+            exit 1
+          fi
+          SCAN_BUCKET="security-scan-artifacts-${PROJECT_ID}"
+          gsutil cp "trivy-image.sarif" "gs://${SCAN_BUCKET}/scans/${REPO_NAME}/trivy-image/${DATE}/trivy-image-${TIMESTAMP}-sha-${GITHUB_SHA}.sarif"
+          
+      #------------------------------------------------------------------
+      # cosign 署名 (Binary Authorization 用)
+      #------------------------------------------------------------------
+      - name: Install cosign
+        uses: sigstore/cosign-installer@dc72c7d5c4d10cd6bcb8cf6e3fd625a9e5e537da  # v3.7.0
+        with:
+          cosign-release: 'v2.4.1'
+
+      - name: Check COSIGN configuration
+        id: cosign_check
+        run: |
+          if [ -n "${{ secrets.COSIGN_KMS_PROJECT }}" ]; then
+            echo "cosign_configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "cosign_configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Sign image with cosign
+        if: steps.cosign_check.outputs.cosign_configured == 'true'
+        env:
+          COSIGN_EXPERIMENTAL: 1
+        run: |
+          echo "Signing image with cosign..."
+          cosign sign --key kms://projects/${{ secrets.COSIGN_KMS_PROJECT }}/locations/${{ secrets.COSIGN_KMS_LOCATION }}/keyRings/${{ secrets.COSIGN_KMS_RING }}/cryptoKeys/${{ secrets.COSIGN_KMS_KEY }} "${IMAGE_TAG}"
+
+      - name: Skip cosign signing
+        if: steps.cosign_check.outputs.cosign_configured == 'false'
+        run: |
+          echo "⚠️ COSIGN KMS settings not configured - skipping image signing"
+          echo "To enable image signing, set the following GitHub Secrets:"
+          echo "  - COSIGN_KMS_PROJECT"
+          echo "  - COSIGN_KMS_LOCATION" 
+          echo "  - COSIGN_KMS_RING"
+          echo "  - COSIGN_KMS_KEY"
+
+      #------------------------------------------------------------------
+      # デプロイ (Binary Authorization で署名検証)
+      #------------------------------------------------------------------
+      - name: Deploy to Cloud Run
+        run: |
+          echo "Deploying to Cloud Run..."
+          gcloud run deploy "${SERVICE_NAME}" \
+            --image="${IMAGE_TAG}" \
+            --region="${REGION}" \
+            --platform=managed \
+            --no-allow-unauthenticated \
+            --env-vars-file=config/env.yaml \
+            --vpc-connector="${VPC_CONNECTOR}" \
+            --quiet
+
+      - name: Display deployment information
+        run: |
+          echo "✅ Deployment completed successfully"
+          SERVICE_URL=$(gcloud run services describe "${SERVICE_NAME}" --region="${REGION}" --format="value(status.url)")
+          echo "🌐 Service URL: ${SERVICE_URL}"
+          echo "🔒 IAP will be configured for secure access"
+
+      #------------------------------------------------------------------
+      # IAP 連携 IAM バインド (invoker)
+      #------------------------------------------------------------------
+      - name: Grant Cloud Run invoker to IAP service agent
+        run: |
+          PROJECT_NUMBER=$(gcloud projects describe "${PROJECT_ID}" --format="value(projectNumber)")
+          SA="service-${PROJECT_NUMBER}@gcp-sa-iap.iam.gserviceaccount.com"
+          echo "Binding roles/run.invoker for IAP agent: ${SA}"
+          gcloud run services add-iam-policy-binding "${SERVICE_NAME}" \
+            --member="serviceAccount:${SA}" \
+            --role="roles/run.invoker" \
+            --region="${REGION}" \
+            --project="${PROJECT_ID}" \
+            --quiet
+
+      - name: Enable IAP on Cloud Run
+        run: |
+          gcloud --quiet alpha run services update "${SERVICE_NAME}" \
+            --region="${REGION}" \
+            --project="${PROJECT_ID}" \
+            --iap
+
+      - name: Grant IAP admin on Cloud Run to WIF SA
+        env:
+          WIF_SERVICE_ACCOUNT: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+        run: |
+          echo "Granting roles/iap.admin to WIF service account on Cloud Run service..."
+          gcloud --quiet beta iap web add-iam-policy-binding \
+            --resource-type=cloud-run \
+            --service="${SERVICE_NAME}" \
+            --region="${REGION}" \
+            --member="serviceAccount:${WIF_SERVICE_ACCOUNT}" \
+            --role="roles/iap.admin" \
+            --project="${PROJECT_ID}" \
+            --condition=None
+
+      #------------------------------------------------------------------
+      # IAP 利用者 (ACCESS_MEMBERS) へのアクセス付与
+      #------------------------------------------------------------------
+      - name: Verify IAP permissions
+        run: |
+          echo "🔍 Checking IAP permissions..."
+          
+          # サービスアカウントのIAP権限を確認
+          CURRENT_SA=$(gcloud config get account)
+          echo "Current service account: $CURRENT_SA"
+          
+          # IAP権限のテスト
+          if gcloud beta iap web get-iam-policy \
+            --resource-type=cloud-run \
+            --service="${SERVICE_NAME}" \
+            --region="${REGION}" \
+            --project="${PROJECT_ID}" &>/dev/null; then
+            echo "✅ IAP permissions verified"
+            echo "iap_permissions_ok=true" >> "$GITHUB_ENV"
+          else
+            echo "⚠️ IAP permissions not available"
+            echo "iap_permissions_ok=false" >> "$GITHUB_ENV"
+            echo "This is expected if IAP admin permissions are not configured"
+          fi
+
+      - name: Grant IAP access to users/groups
+        if: env.iap_permissions_ok == 'true'
+        run: |
+          # Secret Manager から ACCESS_MEMBERS を取得
+          echo "🔐 Retrieving ACCESS_MEMBERS from Secret Manager..."
+          SECRET_DATA=$(gcloud secrets versions access latest --secret="${APP_SECRETS_NAME}")
+          ACCESS_MEMBERS=$(echo "$SECRET_DATA" | grep "^ACCESS_MEMBERS=" | cut -d'=' -f2- || echo "")
+          
+          if [ -n "$ACCESS_MEMBERS" ]; then
+            echo "Granting IAP access to: $ACCESS_MEMBERS"
+            IFS=',' read -ra MEMBERS <<< "$ACCESS_MEMBERS"
+            for MEMBER in "${MEMBERS[@]}"; do
+              MEMBER=$(echo "$MEMBER" | xargs)  # trim whitespace
+              if [ -n "$MEMBER" ]; then
+                echo "Granting IAP access to ${MEMBER}"
+                if gcloud --quiet beta iap web add-iam-policy-binding \
+                  --resource-type=cloud-run \
+                  --service="${SERVICE_NAME}" \
+                  --region="${REGION}" \
+                  --member="${MEMBER}" \
+                  --role="roles/iap.httpsResourceAccessor" \
+                  --project="${PROJECT_ID}" \
+                  --condition=None; then
+                  echo "✅ Successfully granted access to ${MEMBER}"
+                else
+                  echo "❌ Failed to grant access to ${MEMBER}"
+                fi
+              fi
+            done
+          else
+            echo "No ACCESS_MEMBERS found in Secret Manager - skipping IAP access configuration"
+          fi
+
+      - name: IAP configuration fallback
+        if: env.iap_permissions_ok == 'false'
+        run: |
+          echo "⚠️ IAP access configuration skipped due to insufficient permissions"
+          echo ""
+          echo "🔧 Manual IAP configuration required:"
+          echo "1. Go to Google Cloud Console: https://console.cloud.google.com/security/iap?project=${PROJECT_ID}"
+          echo "2. Find your Cloud Run service: ${SERVICE_NAME}"
+          echo "3. Add the following users/groups with 'IAP-secured Web App User' role:"
+          
+          # Secret Manager から ACCESS_MEMBERS を取得
+          SECRET_DATA=$(gcloud secrets versions access latest --secret="${APP_SECRETS_NAME}")
+          ACCESS_MEMBERS=$(echo "$SECRET_DATA" | grep "^ACCESS_MEMBERS=" | cut -d'=' -f2- || echo "")
+          
+          if [ -n "$ACCESS_MEMBERS" ]; then
+            IFS=',' read -ra MEMBERS <<< "$ACCESS_MEMBERS"
+            for MEMBER in "${MEMBERS[@]}"; do
+              MEMBER=$(echo "$MEMBER" | xargs)
+              if [ -n "$MEMBER" ]; then
+                echo "   - ${MEMBER}"
+              fi
+            done
+          else
+            echo "   - No ACCESS_MEMBERS defined in configuration"
+          fi
+          
+          echo ""
+          echo "📋 Or run this command with appropriate permissions:"
+          if [ -n "$ACCESS_MEMBERS" ]; then
+            IFS=',' read -ra MEMBERS <<< "$ACCESS_MEMBERS"
+            for MEMBER in "${MEMBERS[@]}"; do
+              MEMBER=$(echo "$MEMBER" | xargs)
+              if [ -n "$MEMBER" ]; then
+                echo "gcloud beta iap web add-iam-policy-binding \\"
+                echo "  --resource-type=cloud-run \\"
+                echo "  --service=\"${SERVICE_NAME}\" \\"
+                echo "  --region=\"${REGION}\" \\"
+                echo "  --member=\"${MEMBER}\" \\"
+                echo "  --role=\"roles/iap.httpsResourceAccessor\" \\"
+                echo "  --project=\"${PROJECT_ID}\""
+                echo ""
+              fi
+            done
+          fi
